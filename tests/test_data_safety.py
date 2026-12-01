@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from test_billing import COMPONENT, bill_list, setup_sensor, single_detail, success, sensor_environment
 
@@ -380,6 +380,38 @@ class DataFlowTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TokenLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_timeout_logs_are_throttled_and_reset_after_refresh(self):
+        aiohttp_stub = types.SimpleNamespace(ClientTimeout=lambda **kwargs: None)
+        with sensor_environment(), patch.dict(sys.modules, {"aiohttp": aiohttp_stub}):
+            api_module = load_module("custom_components.crcgas.token_api_test", COMPONENT / "api.py")
+
+        secret = "synthetic-secret-token"
+        expired = {"success": True, "msg": "会话超时 " + secret, "statusCode": "SESSION_TIMEOUT"}
+        refreshed = success({"refresh-token": secret, "bo-token": secret})
+        response = MagicMock(status=200)
+        response.__aenter__.return_value = response
+        response.json = AsyncMock(side_effect=[expired, expired, expired, refreshed, expired])
+        session = types.SimpleNamespace(get=Mock(return_value=response))
+        client = api_module.HuarunGasApi(secret, secret, secret, session=session)
+        clock = types.SimpleNamespace(time=Mock(side_effect=[100, 1899, 1900, 1902]))
+
+        with patch.object(api_module, "time", clock):
+            for expected in (logging.ERROR, logging.DEBUG, logging.ERROR):
+                with self.assertLogs(api_module._LOGGER, logging.DEBUG) as logs:
+                    with self.assertRaisesRegex(api_module.SessionTimeoutError, "^会话超时$"):
+                        await client.async_refresh_token()
+                self.assertEqual(max(record.levelno for record in logs.records), expected)
+                self.assertNotIn(secret, "\n".join(logs.output))
+
+            with self.assertLogs(api_module._LOGGER, logging.INFO) as logs:
+                self.assertEqual(await client.async_refresh_token(), refreshed["dataResult"])
+            self.assertTrue(any("已恢复" in message for message in logs.output))
+
+            with self.assertLogs(api_module._LOGGER, logging.ERROR) as logs:
+                with self.assertRaises(api_module.SessionTimeoutError):
+                    await client.async_refresh_token()
+            self.assertEqual(len(logs.records), 1)
+
     async def test_refresh_success_and_failures_do_not_log_credentials(self):
         with sensor_environment():
             with patch.dict(sys.modules, {"aiohttp": types.SimpleNamespace(ClientTimeout=lambda **kwargs: None)}):
