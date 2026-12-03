@@ -205,6 +205,31 @@ class HistorySafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coordinator.data["integration_status"], "api_error")
         self.assertIsNone(coordinator.data["total_gas_cost"])
 
+    async def test_history_service_publishes_local_bills_without_requesting_payments(self):
+        self.sensor.async_setup_history_storage = self.history.async_setup_history_storage
+        api, coordinator, _ = await setup_sensor(self.sensor)
+        coordinator.hass.persisted = {}
+        coordinator.hass.fail_save = False
+        api.async_query_pay_history.return_value = {"success": False}
+        with self.assertLogs("custom_components.crcgas", logging.WARNING):
+            coordinator.data = await coordinator.update_method()
+        last_refresh = coordinator.data["last_fetch_time"]
+        api.async_query_pay_history.reset_mock()
+        api.async_get_gas_bill_list.return_value = success({"data": [historical_bill("prior", 10, "2024-02")]})
+
+        handler = coordinator.hass.services.registered["fetch_history"]
+        result = await handler(types.SimpleNamespace(data={"config_entry_id": "test-entry"}))
+
+        api.async_query_pay_history.assert_not_awaited()
+        self.assertTrue(result["success"])
+        self.assertEqual(len(coordinator.hass.persisted["crcgas_history_test-entry"]["bill_history"]), 2)
+        self.assertEqual(coordinator.data["total_gas_cost"], 43.20)
+        self.assertEqual(coordinator.data["last_month_gas"], 2)
+        self.assertEqual(coordinator.data["previous_bill_period"], "2024-02")
+        self.assertEqual(coordinator.data["last_fetch_time"], last_refresh)
+        self.assertEqual(coordinator.data["failed_endpoints"], ["pay_history"])
+        self.assertEqual(coordinator.data["integration_status"], "api_error")
+
     async def test_coordinator_storage_failure_keeps_other_valid_data_and_marks_error(self):
         self.sensor.async_setup_history_storage = self.history.async_setup_history_storage
         _, coordinator, _ = await setup_sensor(self.sensor)
@@ -274,6 +299,34 @@ class DataFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coordinator.data["last_pay_amount"], 13)
         self.assertEqual(api.async_query_pay_history.await_count, 2)
 
+    async def test_paginated_payment_history_accepts_the_data_list_envelope(self):
+        api, coordinator, entities = await setup_sensor(self.sensor)
+        first = [{"id": str(i), "payTime": f"2026-01-{i+1:02d}", "payAmount": i} for i in range(12)]
+        final = [{"id": "next", "payTime": "2026-02-01", "payAmount": 3}]
+        api.async_query_pay_history.side_effect = [success({"data": first}), success({"data": final})]
+
+        coordinator.data = await coordinator.update_method()
+
+        self.assertEqual(entities["annual_pay_count"].native_value, 13)
+        self.assertEqual(entities["last_pay_amount"].native_value, 3)
+        self.assertEqual(api.async_query_pay_history.await_count, 2)
+        self.assertEqual(coordinator.data["integration_status"], "normal")
+
+    async def test_compact_and_slash_payment_dates_are_counted_by_calendar_year(self):
+        api, coordinator, entities = await setup_sensor(self.sensor)
+        api.async_query_pay_history.return_value = success([
+            {"id": "old", "payTime": " 2025/12/31 18:29:59 ", "payAmount": 24},
+            {"id": "current", "payTime": "20260102183045", "payAmount": 17},
+            {"id": "newest", "payTime": 20260210183045, "payAmount": 0},
+        ])
+
+        coordinator.data = await coordinator.update_method()
+
+        self.assertEqual(entities["annual_pay_count"].native_value, 2)
+        self.assertEqual(entities["last_pay_amount"].native_value, 0)
+        self.assertEqual(entities["last_pay_time"].native_value, "20260210183045")
+        self.assertEqual(coordinator.data["integration_status"], "normal")
+
     async def test_incomplete_payment_count_is_unknown_but_known_last_payment_is_kept(self):
         api, coordinator, entities = await setup_sensor(self.sensor)
         first = [{"id": str(i), "payTime": f"2026-01-{i+1:02d}", "payAmount": i} for i in range(12)]
@@ -285,13 +338,36 @@ class DataFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coordinator.data["integration_status"], "api_error")
 
     async def test_repeated_payment_page_and_invalid_dates_do_not_produce_guessed_counts(self):
-        for repeated in (True, False):
+        for reason, failed_page in (("repeated_page", 2), ("invalid_payment_date", 1)):
             api, coordinator, entities = await setup_sensor(self.sensor)
             page = [{"id": str(i), "payTime": f"2026-01-{i+1:02d}", "payAmount": i} for i in range(12)]
-            api.async_query_pay_history.side_effect = [success(page), success(page)] if repeated else [success([{"payTime": "unknown"}])]
-            with self.assertLogs("custom_components.crcgas", logging.WARNING):
+            api.async_query_pay_history.side_effect = (
+                [success(page), success(page)] if failed_page == 2 else
+                [success([{"payTime": "synthetic-private-payment-value"}])]
+            )
+            with self.assertLogs("custom_components.crcgas", logging.WARNING) as logs:
                 coordinator.data = await coordinator.update_method()
             self.assertIsNone(entities["annual_pay_count"].native_value)
+            self.assertEqual(coordinator.data["integration_status"], "api_error")
+            output = "\n".join(logs.output)
+            self.assertIn(f"page={failed_page}, reason={reason}", output)
+            self.assertNotIn("synthetic-private-payment-value", output)
+
+    async def test_payment_errors_distinguish_rejection_and_invalid_payload(self):
+        for response, reason in (
+            ({"success": False, "msg": "synthetic-private-message", "dataResult": []}, "response_rejected"),
+            (success(None), "unexpected_payload"),
+        ):
+            api, coordinator, entities = await setup_sensor(self.sensor)
+            api.async_query_pay_history.return_value = response
+            with self.assertLogs("custom_components.crcgas", logging.WARNING) as logs:
+                coordinator.data = await coordinator.update_method()
+            self.assertIsNone(entities["annual_pay_count"].native_value)
+            self.assertEqual(coordinator.data["bill_amount"], 33.20)
+            self.assertEqual(coordinator.data["failed_endpoints"], ["pay_history"])
+            output = "\n".join(logs.output)
+            self.assertIn(f"page=1, reason={reason}", output)
+            self.assertNotIn("synthetic-private-message", output)
 
     async def test_previous_usage_is_previous_billing_period_including_true_zero(self):
         response = bill_list()

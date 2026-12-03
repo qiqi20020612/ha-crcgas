@@ -62,9 +62,19 @@ def chart_values(data, now):
 
 
 def parse_payment_time(value):
+    """Parse calendar dates without treating ambiguous numbers as timestamps."""
+    if type(value) is int:
+        value = str(value)
+        if len(value) != 14:
+            return None
     if not isinstance(value, str):
         return None
+    value = value.strip()
     try:
+        if len(value) == 14 and value.isascii() and value.isdecimal():
+            return datetime.strptime(value, "%Y%m%d%H%M%S")
+        if value[4:5] == "/" and value[7:8] == "/":
+            value = value[:10].replace("/", "-") + value[10:]
         return datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None

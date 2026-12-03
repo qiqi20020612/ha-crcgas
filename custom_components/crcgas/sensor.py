@@ -53,6 +53,14 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+class _PaymentHistoryError(ValueError):
+    """A payment history validation error with a diagnostic code safe to log."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 def _safe_float(value, default=0):
     """安全转换数字为float，去除千分位逗号"""
     if value is None or value == "":
@@ -607,12 +615,18 @@ async def async_setup_entry(
 
         session_timeout_count = 0
 
-        def failed(endpoint, exc):
+        def failed(endpoint, exc, *, page=None, reason=None):
             nonlocal session_timeout_count
             api_errors.append(endpoint)
             if isinstance(exc, SessionTimeoutError):
                 session_timeout_count += 1
-            _LOGGER.warning("Data request failed: endpoint=%s, error_type=%s", endpoint, type(exc).__name__)
+            if page is None:
+                _LOGGER.warning("Data request failed: endpoint=%s, error_type=%s", endpoint, type(exc).__name__)
+            else:
+                _LOGGER.warning(
+                    "Data request failed: endpoint=%s, error_type=%s, page=%d, reason=%s",
+                    endpoint, type(exc).__name__, page, reason,
+                )
 
 
 
@@ -648,6 +662,7 @@ async def async_setup_entry(
 
         # 2. Count only after all pages have succeeded. Keep a known latest payment
         # if a later page fails, but never report a partial annual count.
+        page = 1
         try:
             current_year = dt_util.now().year
             seen_pages = set()
@@ -656,16 +671,23 @@ async def async_setup_entry(
             latest_time = ""
             for page in range(1, 101):
                 response = await api.async_query_pay_history(cons_no, page=page, page_num=12)
-                if not bill_response_ok(response) or not isinstance(response.get("dataResult"), list):
-                    raise ValueError("Unsuccessful payment history response")
-                payments = response["dataResult"]
+                if not bill_response_ok(response):
+                    raise _PaymentHistoryError("response_rejected")
+                payments = response.get("dataResult")
+                if isinstance(payments, dict):
+                    payments = payments.get("data")
+                if not isinstance(payments, list):
+                    raise _PaymentHistoryError("unexpected_payload")
                 fingerprint = json.dumps(payments, sort_keys=True)
                 if payments and fingerprint in seen_pages:
-                    raise ValueError("Repeated payment history page")
+                    raise _PaymentHistoryError("repeated_page")
                 seen_pages.add(fingerprint)
                 for payment in payments:
-                    if not isinstance(payment, dict) or not (stamp := parse_payment_time(payment.get("payTime"))):
-                        raise ValueError("Invalid payment date")
+                    if not isinstance(payment, dict):
+                        raise _PaymentHistoryError("unexpected_record")
+                    stamp = parse_payment_time(payment.get("payTime"))
+                    if stamp is None:
+                        raise _PaymentHistoryError("invalid_payment_date")
                     identity = payment.get("id") or payment.get("payNo")
                     if identity is not None:
                         if identity in seen_payments:
@@ -676,16 +698,17 @@ async def async_setup_entry(
                     time_key = stamp.isoformat()
                     if time_key > latest_time:
                         latest_time = time_key
-                        result["last_pay_time"] = payment["payTime"]
+                        result["last_pay_time"] = str(payment["payTime"]).strip()
                         result["last_pay_amount"] = _number(payment.get("payAmount"))
                     count += stamp.year == current_year
                 if len(payments) < 12:
                     result["annual_pay_count"] = count
                     break
             else:
-                raise ValueError("Payment pagination limit reached")
+                raise _PaymentHistoryError("pagination_limit")
         except Exception as exc:
-            failed("pay_history", exc)
+            reason = exc.reason if isinstance(exc, _PaymentHistoryError) else "request_failed"
+            failed("pay_history", exc, page=page, reason=reason)
 
         # 3. 获取账单列表（获取抄表日期和阶梯剩余气量）
 
@@ -850,6 +873,35 @@ async def async_setup_entry(
 
 
 
+    def publish_history_result(storage, fetched):
+        """Publish the saved bills without re-polling unrelated endpoints."""
+        if not coordinator.data or not coordinator.last_update_success:
+            return
+        data = dict(coordinator.data)
+        data["total_gas_cost"] = storage.get_issued_cost()
+        data["history_complete"] = fetched["complete"]
+        current_period = data.get("_last_bill_ym")
+        data["last_month_gas"], data["previous_bill_period"] = previous_usage(
+            storage.get_bill_history(limit=None), current_period if isinstance(current_period, str) else None,
+        )
+
+        failures = set(data.get("failed_endpoints", ()))
+        if not fetched["complete"]:
+            failures.add("history_fetch")
+        else:
+            failures.difference_update(("history_fetch", "history_startup"))
+            if data["total_gas_cost"] is None:
+                failures.add("history_storage")
+            else:
+                failures.discard("history_storage")
+        data["failed_endpoints"] = sorted(failures)
+        if fetched.get("error_type") == SessionTimeoutError.__name__:
+            data["integration_status"] = "token_expired"
+        elif data.get("integration_status") != "token_expired":
+            healthy_status = "normal" if data.get("last_fetch_time") else "unknown"
+            data["integration_status"] = "api_error" if failures else healthy_status
+        coordinator.async_set_updated_data(data)
+
     async def async_initial_setup():
         """Refresh and recover local bills; never modify Recorder on startup."""
         try:
@@ -857,18 +909,7 @@ async def async_setup_entry(
             storage = await async_setup_history_storage(hass, config_entry.entry_id)
             if not storage._data.get("last_fetch_complete"):
                 fetched = await storage.async_fetch_all_bills(api, cons_no)
-                data = dict(coordinator.data or {})
-                data["total_gas_cost"] = storage.get_issued_cost()
-                data["history_complete"] = fetched["complete"]
-                if fetched["complete"] and data["total_gas_cost"] is not None:
-                    remaining = set(data.get("failed_endpoints", [])) - {"history_storage", "history_fetch", "history_startup"}
-                    data["failed_endpoints"] = sorted(remaining)
-                    if data.get("integration_status") != "token_expired":
-                        data["integration_status"] = "api_error" if remaining else "normal"
-                if not fetched["complete"] and data.get("integration_status") != "token_expired":
-                    data["integration_status"] = "api_error"
-                    data["failed_endpoints"] = sorted(set(data.get("failed_endpoints", [])) | {"history_fetch"})
-                coordinator.async_set_updated_data(data)
+                publish_history_result(storage, fetched)
         except Exception as exc:
             _LOGGER.warning("Initial local history refresh failed: error_type=%s", type(exc).__name__)
             data = dict(coordinator.data or {})
@@ -884,9 +925,10 @@ async def async_setup_entry(
         """Fetch local history only; no external or entity statistics are injected."""
         storage = await async_setup_history_storage(hass, config_entry.entry_id)
         fetched = await storage.async_fetch_all_bills(api, cons_no)
-        await coordinator.async_request_refresh()
+        publish_history_result(storage, fetched)
         if not fetched["complete"]:
             raise RuntimeError("History fetch incomplete; saved records retained")
+        _LOGGER.info("历史账单抓取完成: fetched=%d, stored=%d", fetched["total_fetched"], fetched["total_stored"])
         return {"success": fetched["complete"], "result": fetched, "statistics_imported": False}
 
     hass.data[DOMAIN][f"{config_entry.entry_id}_fetch_history"] = async_fetch_history_service
