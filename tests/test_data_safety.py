@@ -337,13 +337,103 @@ class DataFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entities["last_pay_amount"].native_value, 11)
         self.assertEqual(coordinator.data["integration_status"], "api_error")
 
+    async def test_repeated_payment_page_recovers_from_a_complete_year_window(self):
+        api, coordinator, entities = await setup_sensor(self.sensor)
+        current = [
+            {"id": "new-year", "payTime": "2026-01-01", "payAmount": 10},
+            {"id": "known", "payTime": "2026-08-01", "payAmount": 11},
+        ]
+        past = [{"id": f"old-{i}", "payTime": f"2025-12-{i+1:02d}", "payAmount": i} for i in range(10)]
+        first = current + past
+        newest = {"id": "newest", "payTime": "2026-10-02", "payAmount": 0}
+        api.async_query_pay_history.side_effect = [
+            success(first), success(list(reversed(first))), success({"data": current + [newest, past[0]]}),
+        ]
+
+        coordinator.data = await coordinator.update_method()
+
+        self.assertEqual(entities["annual_pay_count"].native_value, 3)
+        self.assertEqual(entities["last_pay_amount"].native_value, 0)
+        self.assertEqual(entities["last_pay_time"].native_value, "2026-10-02")
+        self.assertEqual(coordinator.data["integration_status"], "normal")
+        self.assertEqual(api.async_query_pay_history.await_count, 3)
+        api.async_query_pay_history.assert_awaited_with(
+            "synthetic-cons", page=1, page_num=12, start_ym="2025-12", end_ym="2027-01",
+        )
+
+    async def test_full_year_window_is_split_without_double_counting_overlap(self):
+        payments = [
+            {"id": f"{month}-{day}", "payTime": f"2026-{month:02d}-{day:02d}", "payAmount": day}
+            for month in (2, 10)
+            for day in range(1, 7)
+        ] + [
+            {"payTime": "2026-06-02", "payAmount": 14},
+            {"payTime": "2026-06-02", "payAmount": 14},
+            {"id": "july", "payTime": "2026-07-03", "payAmount": 15},
+        ]
+        for inclusive in (True, False):
+            with self.subTest(inclusive=inclusive):
+                api, coordinator, entities = await setup_sensor(self.sensor)
+
+                async def query(cons_no, page, page_num, start_ym=None, end_ym=None):
+                    if start_ym is None:
+                        return success(payments[:page_num])
+                    rows = []
+                    for payment in payments:
+                        month = payment["payTime"][:7]
+                        if start_ym < month < end_ym or (inclusive and month in (start_ym, end_ym)):
+                            rows.append(payment)
+                    return success(rows[:page_num])
+
+                api.async_query_pay_history.side_effect = query
+                coordinator.data = await coordinator.update_method()
+
+                self.assertEqual(entities["annual_pay_count"].native_value, 15)
+                self.assertEqual(coordinator.data["integration_status"], "normal")
+                self.assertEqual(api.async_query_pay_history.await_count, 5)
+
+    async def test_recovery_rejects_out_of_range_or_missing_known_payments(self):
+        first = [{"id": str(i), "payTime": f"2026-01-{i+1:02d}", "payAmount": i} for i in range(12)]
+        for rows, reason in (
+            ([{"id": "old", "payTime": "2025-01-01", "payAmount": 9}], "recovery_out_of_range"),
+            ([], "recovery_missing_payments"),
+        ):
+            with self.subTest(reason=reason):
+                api, coordinator, entities = await setup_sensor(self.sensor)
+                api.async_query_pay_history.side_effect = [success(first), success(first), success(rows)]
+
+                with self.assertLogs("custom_components.crcgas", logging.WARNING) as logs:
+                    coordinator.data = await coordinator.update_method()
+
+                self.assertIsNone(entities["annual_pay_count"].native_value)
+                self.assertEqual(entities["last_pay_amount"].native_value, 11)
+                self.assertEqual(coordinator.data["failed_endpoints"], ["pay_history"])
+                self.assertIn(f"page=2, reason=repeated_page/{reason}", "\n".join(logs.output))
+
+    async def test_split_ranges_must_include_payments_seen_in_the_full_year_window(self):
+        api, coordinator, entities = await setup_sensor(self.sensor)
+        first_half = [{"id": f"a{i}", "payTime": f"2026-01-{i+1:02d}"} for i in range(6)]
+        second_half = [{"id": f"b{i}", "payTime": f"2026-08-{i+1:02d}"} for i in range(6)]
+        first = first_half + second_half
+        discovered = {"id": "missing-from-subrange", "payTime": "2026-04-01"}
+        api.async_query_pay_history.side_effect = [
+            success(first), success(first), success(first[:-1] + [discovered]),
+            success(first_half), success(second_half),
+        ]
+
+        with self.assertLogs("custom_components.crcgas", logging.WARNING) as logs:
+            coordinator.data = await coordinator.update_method()
+
+        self.assertIsNone(entities["annual_pay_count"].native_value)
+        self.assertIn("reason=repeated_page/recovery_missing_payments", "\n".join(logs.output))
+
     async def test_repeated_payment_page_and_invalid_dates_do_not_produce_guessed_counts(self):
-        for reason, failed_page in (("repeated_page", 2), ("invalid_payment_date", 1)):
+        for reason, failed_page in (("repeated_page/recovery_window_full", 2), ("invalid_payment_date", 1)):
             api, coordinator, entities = await setup_sensor(self.sensor)
             page = [{"id": str(i), "payTime": f"2026-01-{i+1:02d}", "payAmount": i} for i in range(12)]
-            api.async_query_pay_history.side_effect = (
-                [success(page), success(page)] if failed_page == 2 else
-                [success([{"payTime": "synthetic-private-payment-value"}])]
+            api.async_query_pay_history.return_value = (
+                success(page) if failed_page == 2 else
+                success([{"payTime": "synthetic-private-payment-value"}])
             )
             with self.assertLogs("custom_components.crcgas", logging.WARNING) as logs:
                 coordinator.data = await coordinator.update_method()

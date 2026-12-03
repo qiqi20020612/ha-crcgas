@@ -6,6 +6,7 @@
 
 import json
 import logging
+from collections import Counter
 from datetime import timedelta, datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -51,6 +52,7 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_PAYMENT_PAGE_SIZE = 12
 
 
 class _PaymentHistoryError(ValueError):
@@ -59,6 +61,72 @@ class _PaymentHistoryError(ValueError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+def _payment_rows(response):
+    if not bill_response_ok(response):
+        raise _PaymentHistoryError("response_rejected")
+    rows = response.get("dataResult")
+    if isinstance(rows, dict):
+        rows = rows.get("data")
+    if not isinstance(rows, list):
+        raise _PaymentHistoryError("unexpected_payload")
+    return rows
+
+
+def _local_payment_time(payment):
+    if not isinstance(payment, dict):
+        raise _PaymentHistoryError("unexpected_record")
+    stamp = parse_payment_time(payment.get("payTime"))
+    if stamp is None:
+        raise _PaymentHistoryError("invalid_payment_date")
+    return dt_util.as_local(stamp).replace(tzinfo=None) if stamp.tzinfo is not None else stamp
+
+
+def _payment_counts(payments):
+    counts = Counter()
+    for payment in payments:
+        identity = payment.get("id") or payment.get("payNo")
+        if identity is None:
+            counts[("row", json.dumps(payment, sort_keys=True))] += 1
+        else:
+            counts[("id", identity)] = 1
+    return counts
+
+
+async def _recover_year_payments(api, cons_no, year, observed_payments):
+    """Read the year in date ranges small enough to fit in a single page."""
+    known = _payment_counts(observed_payments)
+    recovered = []
+    ranges = [(1, 12)]
+    while ranges:
+        first, last = ranges.pop()
+        # Make the target months interior to the query so either boundary
+        # convention includes them. Only count rows in the target months.
+        lower = (year, first - 1) if first > 1 else (year - 1, 12)
+        upper = (year, last + 1) if last < 12 else (year + 1, 1)
+        response = await api.async_query_pay_history(
+            cons_no, page=1, page_num=_PAYMENT_PAGE_SIZE,
+            start_ym="%04d-%02d" % lower, end_ym="%04d-%02d" % upper,
+        )
+        rows = [(payment, _local_payment_time(payment)) for payment in _payment_rows(response)]
+        if any(not lower <= (stamp.year, stamp.month) <= upper for _, stamp in rows):
+            raise _PaymentHistoryError("recovery_out_of_range")
+        # A child range must account for payments already seen in a wider range.
+        known |= _payment_counts(payment for payment, stamp in rows if stamp.year == year)
+        if len(rows) >= _PAYMENT_PAGE_SIZE:
+            if first == last:
+                raise _PaymentHistoryError("recovery_window_full")
+            middle = (first + last) // 2
+            ranges.extend(((middle + 1, last), (first, middle)))
+            continue
+        recovered.extend(
+            (payment, stamp) for payment, stamp in rows if stamp.year == year and first <= stamp.month <= last
+        )
+    recovered_counts = _payment_counts(payment for payment, _ in recovered)
+    if known - recovered_counts:
+        raise _PaymentHistoryError("recovery_missing_payments")
+    return recovered, sum(recovered_counts.values())
 
 
 def _safe_float(value, default=0):
@@ -663,51 +731,53 @@ async def async_setup_entry(
         # 2. Count only after all pages have succeeded. Keep a known latest payment
         # if a later page fails, but never report a partial annual count.
         page = 1
+        using_date_ranges = False
+        latest_time = None
+
+        def remember_latest_payment(payment, stamp):
+            nonlocal latest_time
+            if latest_time is None or stamp > latest_time:
+                latest_time = stamp
+                result["last_pay_time"] = str(payment["payTime"]).strip()
+                result["last_pay_amount"] = _number(payment.get("payAmount"))
+
         try:
             current_year = dt_util.now().year
             seen_pages = set()
             seen_payments = set()
-            count = 0
-            latest_time = ""
+            observed_year_payments = []
             for page in range(1, 101):
-                response = await api.async_query_pay_history(cons_no, page=page, page_num=12)
-                if not bill_response_ok(response):
-                    raise _PaymentHistoryError("response_rejected")
-                payments = response.get("dataResult")
-                if isinstance(payments, dict):
-                    payments = payments.get("data")
-                if not isinstance(payments, list):
-                    raise _PaymentHistoryError("unexpected_payload")
-                fingerprint = json.dumps(payments, sort_keys=True)
+                response = await api.async_query_pay_history(cons_no, page=page, page_num=_PAYMENT_PAGE_SIZE)
+                payments = _payment_rows(response)
+                fingerprint = tuple(sorted(json.dumps(payment, sort_keys=True) for payment in payments))
                 if payments and fingerprint in seen_pages:
-                    raise _PaymentHistoryError("repeated_page")
+                    using_date_ranges = True
+                    recovered, count = await _recover_year_payments(api, cons_no, current_year, observed_year_payments)
+                    for payment, stamp in recovered:
+                        remember_latest_payment(payment, stamp)
+                    result["annual_pay_count"] = count
+                    _LOGGER.debug("Payment history recovered by date range after a repeated page: page=%d", page)
+                    break
                 seen_pages.add(fingerprint)
                 for payment in payments:
-                    if not isinstance(payment, dict):
-                        raise _PaymentHistoryError("unexpected_record")
-                    stamp = parse_payment_time(payment.get("payTime"))
-                    if stamp is None:
-                        raise _PaymentHistoryError("invalid_payment_date")
+                    stamp = _local_payment_time(payment)
                     identity = payment.get("id") or payment.get("payNo")
                     if identity is not None:
                         if identity in seen_payments:
                             continue
                         seen_payments.add(identity)
-                    if stamp.tzinfo is not None:
-                        stamp = dt_util.as_local(stamp).replace(tzinfo=None)
-                    time_key = stamp.isoformat()
-                    if time_key > latest_time:
-                        latest_time = time_key
-                        result["last_pay_time"] = str(payment["payTime"]).strip()
-                        result["last_pay_amount"] = _number(payment.get("payAmount"))
-                    count += stamp.year == current_year
-                if len(payments) < 12:
-                    result["annual_pay_count"] = count
+                    remember_latest_payment(payment, stamp)
+                    if stamp.year == current_year:
+                        observed_year_payments.append(payment)
+                if len(payments) < _PAYMENT_PAGE_SIZE:
+                    result["annual_pay_count"] = len(observed_year_payments)
                     break
             else:
                 raise _PaymentHistoryError("pagination_limit")
         except Exception as exc:
             reason = exc.reason if isinstance(exc, _PaymentHistoryError) else "request_failed"
+            if using_date_ranges:
+                reason = f"repeated_page/{reason}"
             failed("pay_history", exc, page=page, reason=reason)
 
         # 3. 获取账单列表（获取抄表日期和阶梯剩余气量）
